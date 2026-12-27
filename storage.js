@@ -29,11 +29,10 @@ function getGuildConfig(guildId) {
         db.guilds[guildId] = {
             enabled: true,
             brandName: 'ATRIC STUDIO',
-            ticketCategoryId: null,
+            orderChannelId: null,
             staffRoleId: null,
             leadsChannelId: null,
             vouchesChannelId: null,
-            ticketPanelUrl: null,
             watchChannels: [],
             ghostDeleteSec: 180,
             userCooldownSec: 45,

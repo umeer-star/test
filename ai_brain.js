@@ -91,8 +91,8 @@ function regexFallback(rawText, cfg) {
             isWhale,
             language,
             shortHook: isUrdu
-                ? 'Live rate neeche lock kar diya hai — 1 click mein ticket khol sakte ho:'
-                : 'Live quote locked below — open a pre-filled ticket in 1 click:',
+                ? 'Live rate neeche lock kar diya hai — order channel mein ja kar ticket khol lo:'
+                : 'Live quote locked below — head to the order channel below to buy:',
             source: 'regex'
         };
     }

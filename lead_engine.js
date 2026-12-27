@@ -1,16 +1,13 @@
 const crypto = require('crypto');
-const {
-    EmbedBuilder,
-    ActionRowBuilder,
-    ButtonBuilder,
-    ButtonStyle,
-    ChannelType,
-    PermissionFlagsBits
-} = require('discord.js');
+const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } = require('discord.js');
 const { getGuildConfig, saveDB, bumpStat } = require('./storage');
 
-const activeQuotes = new Map();
-const pendingWhaleTimers = new Map();
+const recentQuotes = new Map();       // userId -> { guildId, quoteId, expiresAt }
+const pendingWhaleTimers = new Map(); // userId -> Timeout
+
+function getOrderChannelUrl(guildId, orderChannelId) {
+    return orderChannelId ? `https://discord.com/channels/${guildId}/${orderChannelId}` : null;
+}
 
 function computeReverseBudget(budget, currency, rates) {
     if (currency === 'PKR') {
@@ -23,7 +20,7 @@ function computeReverseBudget(budget, currency, rates) {
     return { instantQty: qty, gamepassQty: qty };
 }
 
-function createLockedQuote({ guildId, userId, qty, rates, discountPct = 0 }) {
+function createQuoteRef({ guildId, userId, qty, rates, discountPct = 0 }) {
     const quoteId = crypto.randomBytes(3).toString('hex').toUpperCase();
     const mult = 1 - discountPct / 100;
 
@@ -33,23 +30,13 @@ function createLockedQuote({ guildId, userId, qty, rates, discountPct = 0 }) {
     const gpPrice = Math.ceil(qty / 0.7);
     const expiresAt = Date.now() + 15 * 60 * 1000;
 
-    const quote = {
-        quoteId,
-        guildId,
-        userId,
-        qty,
-        pkrInstant,
-        pkrGamepass,
-        usdTotal,
-        gpPrice,
-        discountPct,
-        expiresAt,
-        openedTicket: false
-    };
+    recentQuotes.set(userId, { guildId, quoteId, expiresAt });
+    setTimeout(() => {
+        const cur = recentQuotes.get(userId);
+        if (cur && cur.quoteId === quoteId) recentQuotes.delete(userId);
+    }, 15 * 60 * 1000);
 
-    activeQuotes.set(quoteId, quote);
-    setTimeout(() => activeQuotes.delete(quoteId), 16 * 60 * 1000);
-    return quote;
+    return { quoteId, qty, pkrInstant, pkrGamepass, usdTotal, gpPrice, discountPct, expiresAt };
 }
 
 function cancelWhaleRadar(userId) {
@@ -57,6 +44,16 @@ function cancelWhaleRadar(userId) {
         clearTimeout(pendingWhaleTimers.get(userId));
         pendingWhaleTimers.delete(userId);
     }
+}
+
+// Passively detects when ATRIC v2.0 opens a ticket for a recently quoted buyer
+function markUserConverted(guildId, userId) {
+    const q = recentQuotes.get(userId);
+    if (!q || q.guildId !== guildId) return false;
+    recentQuotes.delete(userId);
+    cancelWhaleRadar(userId);
+    bumpStat(guildId, 'ticketsOpened');
+    return true;
 }
 
 function armWhaleRadar({ client, message, aiResult, cfg }) {
@@ -77,7 +74,7 @@ function armWhaleRadar({ client, message, aiResult, cfg }) {
             .setColor(0xD4AF37)
             .setTitle('🐋 Unconverted High-Value Lead Alert')
             .setDescription(
-                `${message.author} asked about a high-value order in <#${message.channel.id}> and hasn't opened a ticket after 2 mins.`
+                `${message.author} asked about a high-value order in <#${message.channel.id}> and hasn't opened an ATRIC ticket yet.`
             )
             .addFields(
                 { name: 'Message', value: `\`\`\`${message.content.slice(0, 220)}\`\`\``, inline: false },
@@ -88,10 +85,7 @@ function armWhaleRadar({ client, message, aiResult, cfg }) {
             .setTimestamp();
 
         const row = new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setLabel('Jump to Message')
-                .setStyle(ButtonStyle.Link)
-                .setURL(message.url)
+            new ButtonBuilder().setLabel('Jump to Message').setStyle(ButtonStyle.Link).setURL(message.url)
         );
 
         await ch.send({
@@ -104,129 +98,73 @@ function armWhaleRadar({ client, message, aiResult, cfg }) {
     pendingWhaleTimers.set(message.author.id, timer);
 }
 
-async function openInstantQuoteTicket(interaction, quoteId) {
-    const quote = activeQuotes.get(quoteId);
-    if (!quote) {
-        return interaction.reply({ content: '⏰ Yeh locked quote expire ho gaya hai — dobara rate pooch kar fresh quote lein.', ephemeral: true });
-    }
-    if (interaction.user.id !== quote.userId) {
-        return interaction.reply({ content: '⚠️ Yeh locked quote kisi aur buyer ke liye generate hua tha.', ephemeral: true });
-    }
-    if (quote.openedTicket) {
-        return interaction.reply({ content: '✅ Is quote ka ticket already open ho chuka hai!', ephemeral: true });
-    }
-
-    const { cfg } = getGuildConfig(interaction.guild.id);
-    if (!cfg.ticketCategoryId) {
-        return interaction.reply({ content: '⚠️ Admin ne abhi `/closer-setup` mein ticket category set nahi ki.', ephemeral: true });
-    }
-
-    cancelWhaleRadar(interaction.user.id);
-    await interaction.deferReply({ ephemeral: true });
-
-    quote.openedTicket = true;
-    bumpStat(interaction.guild.id, 'ticketsOpened');
-
-    const perms = [
-        { id: interaction.guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-        { id: interaction.user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles] }
-    ];
-    if (cfg.staffRoleId) {
-        perms.push({
-            id: cfg.staffRoleId,
-            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.AttachFiles]
-        });
-    }
-
-    const cleanUser = interaction.user.username.replace(/[^a-zA-Z0-9]/g, '').slice(0, 10) || 'buyer';
-    const ticketCh = await interaction.guild.channels.create({
-        name: `⚡・quote-${quote.qty}-${cleanUser}`,
-        type: ChannelType.GuildText,
-        parent: cfg.ticketCategoryId,
-        topic: `${cfg.brandName} Locked Quote #${quote.quoteId} | Buyer: ${interaction.user.tag}`,
-        permissionOverwrites: perms
-    });
-
-    const expUnix = Math.floor(quote.expiresAt / 1000);
-    const card = new EmbedBuilder()
-        .setColor(0xD4AF37)
-        .setTitle(`🔒 Locked Quote Ticket • #${quote.quoteId}`)
-        .setDescription(
-            `Instant checkout ticket created directly from public chat!${quote.discountPct ? `\n🎁 **${quote.discountPct}% First-Order Discount Applied**` : ''}`
-        )
-        .addFields(
-            { name: 'Quantity', value: `\`${quote.qty.toLocaleString('en-US')} R$\``, inline: true },
-            { name: 'Instant (PKR)', value: `\`Rs. ${quote.pkrInstant.toLocaleString('en-US')}\``, inline: true },
-            { name: 'Gamepass (PKR)', value: `\`Rs. ${quote.pkrGamepass.toLocaleString('en-US')}\`\n*(Set pass: \`${quote.gpPrice.toLocaleString('en-US')} R$\`)*`, inline: true },
-            { name: 'International', value: `\`$${quote.usdTotal} USD\``, inline: true },
-            { name: 'Rate Locked Until', value: `<t:${expUnix}:R>`, inline: true }
-        )
-        .setFooter({ text: 'Drop your Roblox username & payment method here — staff is on the way.' })
-        .setTimestamp();
-
-    const closeRow = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId('closer_close_ticket')
-            .setLabel('Close Quote Ticket')
-            .setStyle(ButtonStyle.Danger)
-            .setEmoji('🔒')
-    );
-
-    await ticketCh.send({
-        content: `${interaction.user} ${cfg.staffRoleId ? `<@&${cfg.staffRoleId}>` : ''}`,
-        embeds: [card],
-        components: [closeRow]
-    });
-
-    return interaction.editReply(`✅ **Instant Ticket Ready:** <#${ticketCh.id}> *(Rate locked for 15 mins)*`);
-}
-
-async function claimFirstBuyerCoupon(interaction, qty) {
+async function claimFirstBuyerCoupon(interaction, qty, client) {
     const { db, cfg } = getGuildConfig(interaction.guild.id);
     if (cfg.couponsUsed[interaction.user.id]) {
-        return interaction.reply({ content: '⚠️ Aap apna 1-time starter discount coupon pehle claim kar chuke hain.', ephemeral: true });
+        return interaction.reply({ content: '⚠️ Aap apna 1-time starter discount code pehle claim kar chuke hain.', ephemeral: true });
     }
 
-    cfg.couponsUsed[interaction.user.id] = Date.now();
+    const disc = cfg.firstBuyerDiscountPct || 5;
+    const code = `ATRIC${disc}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+    cfg.couponsUsed[interaction.user.id] = { code, claimedAt: Date.now() };
     cfg.stats.couponsClaimed = (cfg.stats.couponsClaimed || 0) + 1;
     saveDB(db);
 
-    const quote = createLockedQuote({
+    const quote = createQuoteRef({
         guildId: interaction.guild.id,
         userId: interaction.user.id,
         qty: qty || 1000,
         rates: cfg.rates,
-        discountPct: cfg.firstBuyerDiscountPct || 5
+        discountPct: disc
     });
 
     const expUnix = Math.floor(quote.expiresAt / 1000);
+    const orderMention = cfg.orderChannelId ? `<#${cfg.orderChannelId}>` : 'the order channel';
+    const orderUrl = getOrderChannelUrl(interaction.guild.id, cfg.orderChannelId);
+
     const embed = new EmbedBuilder()
         .setColor(0x2ECC71)
-        .setTitle(`🎁 ${quote.discountPct}% Starter Discount Unlocked!`)
+        .setTitle(`🎁 ${disc}% Starter Discount Unlocked!`)
         .setDescription(
-            `Yeh discounted rate sirf **aapke liye** <t:${expUnix}:R> tak locked hai:\n\n` +
+            `**Your Code:** \`${code}\` *(Valid until <t:${expUnix}:R>)*\n\n` +
             `• **Quantity:** \`${quote.qty.toLocaleString('en-US')} R$\`\n` +
             `• **Discounted Instant (PKR):** \`Rs. ${quote.pkrInstant.toLocaleString('en-US')}\`\n` +
             `• **Discounted Gamepass (PKR):** \`Rs. ${quote.pkrGamepass.toLocaleString('en-US')}\`\n` +
-            `• **International:** \`$${quote.usdTotal} USD\``
+            `• **International:** \`$${quote.usdTotal} USD\`\n\n` +
+            `Open a ticket in ${orderMention} and paste **\`${code}\`** inside your ticket.`
         );
 
-    const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId(`closer_lock:${quote.quoteId}`)
-            .setLabel('Open Discounted Ticket')
-            .setStyle(ButtonStyle.Success)
-            .setEmoji('⚡')
-    );
+    const components = [];
+    if (orderUrl) {
+        components.push(
+            new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setLabel('Go to #order').setStyle(ButtonStyle.Link).setURL(orderUrl).setEmoji('🛒')
+            )
+        );
+    }
 
-    return interaction.reply({ embeds: [embed], components: [row], ephemeral: true });
+    // Silently log valid coupon to staff leads channel so staff can verify it inside ATRIC tickets
+    if (cfg.leadsChannelId) {
+        const ch = client.channels.cache.get(cfg.leadsChannelId);
+        if (ch) {
+            const logEmbed = new EmbedBuilder()
+                .setColor(0x2ECC71)
+                .setTitle('🎟️ Verified Starter Coupon Issued')
+                .setDescription(`${interaction.user} claimed **\`${code}\`** (${disc}% off on ~${quote.qty} R$). Expires <t:${expUnix}:R>.`)
+                .setTimestamp();
+            ch.send({ embeds: [logEmbed] }).catch(() => {});
+        }
+    }
+
+    return interaction.reply({ embeds: [embed], components, ephemeral: true });
 }
 
 module.exports = {
+    getOrderChannelUrl,
     computeReverseBudget,
-    createLockedQuote,
+    createQuoteRef,
     armWhaleRadar,
-    cancelWhaleRadar,
-    openInstantQuoteTicket,
+    markUserConverted,
     claimFirstBuyerCoupon
 };
